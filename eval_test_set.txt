@@ -1,0 +1,257 @@
+def evaluate_test_set(test_dataset):
+
+        from collections import Counter
+
+        field_correct = {field: 0 for field in OUTPUT_FIELDS}
+
+        exact_matches = 0
+        valid_json_count = 0
+        invalid_outcome_count = 0
+
+        # TP, FP and FN for every output field
+        field_counts = {
+            field: {"tp": 0, "fp": 0, "fn": 0}
+            for field in OUTPUT_FIELDS
+        }
+
+        extra_field_fp = 0
+        total = len(test_dataset)
+
+        if total == 0:
+            raise ValueError("Test dataset is empty.")
+
+        def is_empty(value):
+            return (
+                    value is None
+                    or (isinstance(value, str) and not value.strip())
+                    or (
+                            isinstance(value, (list, tuple, dict, set))
+                            and len(value) == 0
+                    )
+            )
+
+        def calculate_counts(expected, predicted, counts):
+
+            if is_empty(expected) and is_empty(predicted):
+                return
+
+            elif is_empty(expected) and not is_empty(predicted):
+                counts["fp"] += 1
+
+            elif not is_empty(expected) and is_empty(predicted):
+                counts["fn"] += 1
+
+            elif normalize_value(expected) == normalize_value(predicted):
+                counts["tp"] += 1
+
+            else:
+                # Wrong value: one FP and one FN
+                counts["fp"] += 1
+                counts["fn"] += 1
+
+        for index, example in enumerate(test_dataset):
+
+            prediction_text = generate_claim_assessment(
+                example["input"]
+            )
+
+            # Parse JSON response
+            try:
+                prediction = extract_json(prediction_text)
+
+                if isinstance(prediction, dict):
+                    valid_json_count += 1
+                else:
+                    prediction = {}
+
+            except Exception:
+                prediction = {}
+
+            expected = example["output"]
+
+            # Validate final outcome
+            if prediction.get("final_outcome") not in ALLOWED_FINAL_OUTCOMES:
+                if "final_outcome" in prediction:
+                    invalid_outcome_count += 1
+
+            # Exact JSON match
+            record_exact = (
+                    set(prediction.keys()) == set(OUTPUT_FIELDS)
+            )
+
+            # Evaluate individual fields
+            for field in OUTPUT_FIELDS:
+
+                expected_value = expected.get(field, "")
+                predicted_value = prediction.get(field, "")
+
+                # Field-level accuracy
+                if (
+                        normalize_value(expected_value)
+                        == normalize_value(predicted_value)
+                ):
+                    field_correct[field] += 1
+                else:
+                    record_exact = False
+
+                # Entity-level F1 for fraud indicators
+                if field == "fraud_or_risk_indicators":
+
+                    expected_items = (
+                        expected_value
+                        if isinstance(expected_value, list)
+                        else ([] if is_empty(expected_value) else [expected_value])
+                    )
+
+                    predicted_items = (
+                        predicted_value
+                        if isinstance(predicted_value, list)
+                        else ([] if is_empty(predicted_value) else [predicted_value])
+                    )
+
+                    expected_counter = Counter(
+                        normalize_value(x)
+                        for x in expected_items
+                        if not is_empty(x)
+                    )
+
+                    predicted_counter = Counter(
+                        normalize_value(x)
+                        for x in predicted_items
+                        if not is_empty(x)
+                    )
+
+                    matched = expected_counter & predicted_counter
+
+                    field_counts[field]["tp"] += sum(matched.values())
+
+                    field_counts[field]["fp"] += sum(
+                        (predicted_counter - expected_counter).values()
+                    )
+
+                    field_counts[field]["fn"] += sum(
+                        (expected_counter - predicted_counter).values()
+                    )
+
+                else:
+
+                    calculate_counts(
+                        expected_value,
+                        predicted_value,
+                        field_counts[field]
+                    )
+
+            # Unexpected JSON fields
+            for key in prediction:
+                if key not in OUTPUT_FIELDS:
+                    extra_field_fp += 1
+
+            if record_exact:
+                exact_matches += 1
+
+            if (index + 1) % 100 == 0:
+                print(
+                    f"Evaluated {index + 1}/{total} test records..."
+                )
+
+        # Overall TP, FP and FN
+        tp = sum(x["tp"] for x in field_counts.values())
+
+        fp = (
+                sum(x["fp"] for x in field_counts.values())
+                + extra_field_fp
+        )
+
+        fn = sum(x["fn"] for x in field_counts.values())
+
+        # Overall Precision, Recall and F1
+        precision = tp / (tp + fp) if (tp + fp) else 0
+
+        recall = tp / (tp + fn) if (tp + fn) else 0
+
+        f1 = (
+            2 * precision * recall / (precision + recall)
+            if (precision + recall) else 0
+        )
+
+        # Per-field Precision, Recall and F1
+        per_field_metrics = {}
+
+        for field, counts in field_counts.items():
+            p = (
+                counts["tp"] / (counts["tp"] + counts["fp"])
+                if (counts["tp"] + counts["fp"]) else 0
+            )
+
+            r = (
+                counts["tp"] / (counts["tp"] + counts["fn"])
+                if (counts["tp"] + counts["fn"]) else 0
+            )
+
+            field_f1 = (
+                2 * p * r / (p + r)
+                if (p + r) else 0
+            )
+
+            per_field_metrics[field] = {
+                "TP": counts["tp"],
+                "FP": counts["fp"],
+                "FN": counts["fn"],
+                "precision": p,
+                "recall": r,
+                "f1": field_f1
+            }
+
+        # Display results
+        print("\n" + "=" * 80)
+        print("TEST SET RESULTS")
+        print("=" * 80)
+
+        print(f"Total test records       : {total}")
+        print(f"Valid JSON predictions   : {valid_json_count}")
+        print(f"JSON validity            : {valid_json_count / total:.4f}")
+        print(f"Exact structured match   : {exact_matches / total:.4f}")
+        print(f"Invalid final_outcome    : {invalid_outcome_count}")
+
+        print("\nFIELD-LEVEL ACCURACY")
+
+        for field in OUTPUT_FIELDS:
+            accuracy = field_correct[field] / total
+            print(f"{field:30s}: {accuracy:.4f}")
+
+        print("\nOVERALL F1 EVALUATION")
+
+        print(f"True Positives (TP)      : {tp}")
+        print(f"False Positives (FP)     : {fp}")
+        print(f"False Negatives (FN)     : {fn}")
+
+        print(f"Precision                : {precision:.4f}")
+        print(f"Recall                   : {recall:.4f}")
+        print(f"Micro F1                 : {f1:.4f}")
+
+        print("\nPER-FIELD F1 EVALUATION")
+
+        for field, metrics in per_field_metrics.items():
+            print(f"\n{field}")
+            print(f"  TP        : {metrics['TP']}")
+            print(f"  FP        : {metrics['FP']}")
+            print(f"  FN        : {metrics['FN']}")
+            print(f"  Precision : {metrics['precision']:.4f}")
+            print(f"  Recall    : {metrics['recall']:.4f}")
+            print(f"  F1        : {metrics['f1']:.4f}")
+
+        return {
+            "json_validity": valid_json_count / total,
+            "exact_match": exact_matches / total,
+            "field_accuracy": {
+                field: field_correct[field] / total
+                for field in OUTPUT_FIELDS
+            },
+            "TP": tp,
+            "FP": fp,
+            "FN": fn,
+            "precision": precision,
+            "recall": recall,
+            "micro_f1": f1,
+            "per_field_metrics": per_field_metrics
+        }
