@@ -1,0 +1,29 @@
+# Export all graphs into a single PDF
+
+from pypdf import PdfWriter
+from io import BytesIO
+
+PDF_PATH = OUTPUT_DIR / "slm_comparative_graphs.pdf"
+
+writer = PdfWriter()
+
+for fig in figures:
+
+    pdf_bytes = fig.to_image(
+        format="pdf",
+        width=1400,
+        height=800
+    )
+
+    writer.append(BytesIO(pdf_bytes))
+
+if figures:
+    with open(PDF_PATH, "wb") as f:
+        writer.write(f)
+
+    print(f"Total graphs exported: {len(figures)}")
+    print(f"PDF saved to: {PDF_PATH}")
+else:
+    print("No graphs available for export.")
+
+writer.close()
