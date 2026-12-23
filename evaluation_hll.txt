@@ -1,0 +1,148 @@
+ADAPTER_TO_TEST = ADAPTER_DIR  # Change to a prior saved model_adapter path when needed
+
+manifest_path = Path(ADAPTER_TO_TEST).parent / "split_manifest.json"
+if not manifest_path.is_file():
+    raise FileNotFoundError("The matching split_manifest.json is required to verify held-out IDs.")
+saved_split = json.loads(manifest_path.read_text(encoding="utf-8"))["split_ids"]
+if set(saved_split["train"]) != set(split_ids["train"]) or set(saved_split["validation"]) != set(split_ids["validation"]) or set(saved_split["test"]) != set(split_ids["test"]):
+    raise ValueError("The current data split differs from the saved model's split.")
+if set(saved_split["test"]) & (set(saved_split["train"]) | set(saved_split["validation"])):
+    raise ValueError("Saved test split overlaps training or validation.")
+
+test_model, test_processor = FastVisionModel.from_pretrained(
+    model_name=str(ADAPTER_TO_TEST),
+    max_seq_length=MAX_SEQ_LENGTH,
+    load_in_4bit=LOAD_IN_4BIT,
+    local_files_only=LOCAL_FILES_ONLY,
+)
+FastVisionModel.for_inference(test_model)
+test_model.eval()
+
+
+def predict_claim(row):
+    message = user_message(row)
+    images = [part["image"] for part in message["content"] if part["type"] == "image"]
+    prompt = test_processor.apply_chat_template(
+        [message], tokenize=False, add_generation_prompt=True,
+    )
+    inputs = test_processor(
+        text=[prompt], images=images, add_special_tokens=False,
+        return_tensors="pt", truncation=False,
+    )
+    if inputs["input_ids"].shape[-1] + MAX_NEW_TOKENS > MAX_SEQ_LENGTH:
+        raise ValueError("Test sequence and generation allowance exceed configured context.")
+    inputs = inputs.to(test_model.device)
+    with torch.inference_mode():
+        output_ids = test_model.generate(
+            **inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False, use_cache=True,
+        )
+    tokenizer = getattr(test_processor, "tokenizer", test_processor)
+    response = tokenizer.decode(
+        output_ids[0, inputs["input_ids"].shape[-1]:],
+        skip_special_tokens=True,
+    ).strip()
+    return response
+
+
+# Test inference and accuracy calculation
+
+counts = Counter()
+
+total = len(test_raw)
+correct_class = 0
+correct_parts = 0
+correct_impact = 0
+correct_overall = 0
+valid_json = 0
+
+
+def exact_list_match(predicted, expected):
+    return (
+        isinstance(predicted, list)
+        and all(isinstance(x, str) for x in predicted)
+        and set(predicted) == set(expected)
+    )
+
+
+for row in tqdm(test_raw, desc="Testing fine-tuned model"):
+
+    actual = row["record"]["output"]
+    cls = actual["review_class"]
+
+    response = predict_claim(row)
+
+    # Parse model response
+    try:
+        predicted = json.loads(response)
+
+        if not isinstance(predicted, dict):
+            raise ValueError("Expected JSON object")
+
+        valid_json += 1
+
+    except (json.JSONDecodeError, ValueError):
+        predicted = {}
+
+    # Calculate field-level matches
+    class_match = (
+        predicted.get("review_class")
+        == actual["review_class"]
+    )
+
+    parts_match = exact_list_match(
+        predicted.get("damaged_parts"),
+        actual["damaged_parts"]
+    )
+
+    impact_match = exact_list_match(
+        predicted.get("functional_impact"),
+        actual["functional_impact"]
+    )
+
+    correct_class += int(class_match)
+    correct_parts += int(parts_match)
+    correct_impact += int(impact_match)
+
+    correct_overall += int(
+        class_match and parts_match and impact_match
+    )
+
+    # Display limited samples per class
+    if (
+        TEST_SAMPLES_PER_CLASS is None
+        or counts[cls] < TEST_SAMPLES_PER_CLASS
+    ):
+        counts[cls] += 1
+
+        print("\n" + "=" * 70)
+        print("Claim:", actual["claim_id"])
+
+        print("PREDICTED:")
+        print(response)
+
+        print("EXPECTED:")
+        print(json.dumps(
+            actual, indent=2, ensure_ascii=False
+        ))
+
+
+# Calculate accuracy
+def accuracy(correct):
+    return round(correct / total * 100, 3)
+
+
+print("\n" + "=" * 70)
+print("FINE-TUNED MODEL ACCURACY")
+print("=" * 70)
+
+print(f"Total Test Claims       : {total}")
+print(f"Valid JSON Rate         : {accuracy(valid_json)}%")
+print(f"Review Class Accuracy   : {accuracy(correct_class)}%")
+print(f"Damaged Parts Accuracy  : {accuracy(correct_parts)}%")
+print(f"Functional Impact Accuracy : {accuracy(correct_impact)}%")
+print(f"Overall Accuracy        : {accuracy(correct_overall)}%")
+
+# Release GPU memory
+del test_model, test_processor
+gc.collect()
+torch.cuda.empty_cache()
